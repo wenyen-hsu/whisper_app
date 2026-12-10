@@ -42,33 +42,25 @@ pip install -r requirements.txt
 - 若模型或音檔品質不佳，仍可能出現 (Speaking Chinese) 或 (speaking in foreign language)。
 - 產生 SRT 字幕與純文字。
 
-## requirements.txt 範例
+## requirements.txt
 
-```
-fastapi==0.115.12
-uvicorn==0.34.2
-python-multipart==0.0.20
-whispercpp==0.0.17
-ffmpeg-python==0.2.0
-soundfile
-pydantic==2.11.4
-starlette==0.46.2
-pytest==8.3.5
-pytest-cov==6.1.1
-numpy
-langdetect
-```
+伺服器依賴列在 `requirements.txt`。轉錄使用本機的 `whisper-cli`，不安裝 `whispercpp` Python 套件。
 
 ## Whisper 模型下載
 - 建議下載 `ggml-medium.bin` 或 `ggml-large-v3.bin`
 - 放到 `~/.local/share/whispercpp/ggml-medium.bin`
 - [官方下載連結](https://huggingface.co/datasets/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin)
 
-## 啟動 FastAPI 伺服器
+## 在 M4 mini 安裝與啟動
+
+Apple Silicon 的安裝步驟在 `usage.md`。在專案根目錄：
 
 ```sh
-uvicorn src.api.main:app --reload
+./scripts/setup-m4.sh
+./scripts/run-m4.sh
 ```
+
+API 聽 `127.0.0.1:8001`，與前端 `package.json` 的 proxy 一致。前端另開終端機執行 `cd frontend && npm start`。
 
 ## 其他注意事項
 - **隱私優先**：所有音訊與模型皆在本地處理，無任何雲端 API。
