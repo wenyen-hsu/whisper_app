@@ -1,41 +1,192 @@
+"""Local whisper.cpp transcription.
+
+Transcription runs the Metal ``whisper-cli`` binary. Audio never leaves the machine.
 """
-Whisper.cpp Python binding wrapper for local transcription.
-"""
-from typing import Optional, Dict, Any  # 型別註解
-import os  # 作業系統操作
-import subprocess  # 直接呼叫 ffmpeg 並捕捉 stderr
-import soundfile as sf  # 讀取 wav 檔
-import numpy as np
-from whispercpp import Whisper  # Whisper.cpp 綁定
+from typing import Optional
+import os
+import subprocess
 import logging
 import tempfile
 
-MODEL_PATH = os.getenv("WHISPER_MODEL_PATH", "medium")  # 讀取模型路徑環境變數
+MODEL_PATH = os.getenv("WHISPER_MODEL_PATH", "medium")
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+_MIN_MODEL_BYTES = 1_000_000
+
+
+def _is_real_model(path: str) -> bool:
+    """Return whether ``path`` is a ggml weight file rather than a Git LFS pointer.
+
+    Args:
+        path: Candidate model path.
+
+    Returns:
+        True when the file exists, is large enough to be a model, and does not
+        start with a Git LFS pointer header.
+    """
+    if not path or not os.path.isfile(path):
+        return False
+    if os.path.getsize(path) < _MIN_MODEL_BYTES:
+        return False
+    with open(path, "rb") as handle:
+        head = handle.read(64)
+    return not head.startswith(b"version https://git-lfs")
+
+
+def resolve_model_path(model_path: str) -> str:
+    """Resolve a model name or path to a local ggml file.
+
+    Args:
+        model_path: Absolute path, relative path, or a short name such as
+            ``medium``.
+
+    Returns:
+        Absolute path of the first real model file. When none exists, returns
+        the expected path under ``~/.local/share/whispercpp`` so the error
+        names the file the CLI needs.
+    """
+    if _is_real_model(model_path):
+        return os.path.abspath(model_path)
+    name = "medium"
+    if model_path and model_path != "medium":
+        base = os.path.basename(model_path)
+        if base.startswith("ggml-") and base.endswith(".bin"):
+            name = base[len("ggml-") : -len(".bin")]
+        elif not model_path.endswith(".bin"):
+            name = model_path
+    candidates = [
+        os.path.join(REPO_ROOT, "models", f"ggml-{name}.bin"),
+        os.path.join(
+            os.path.expanduser("~"),
+            ".local",
+            "share",
+            "whispercpp",
+            f"ggml-{name}.bin",
+        ),
+    ]
+    for candidate in candidates:
+        if _is_real_model(candidate):
+            return candidate
+    return candidates[-1]
+
+
+def build_whisper_command(
+    cli: str,
+    audio_path: str,
+    model_path: str,
+    output_base: str,
+    lang: Optional[str] = None,
+) -> list:
+    """Build the whisper.cpp CLI command for one file.
+
+    Args:
+        cli: Path to ``whisper-cli``.
+        audio_path: 16 kHz mono wav.
+        model_path: Local ggml model file.
+        output_base: Path prefix for ``.txt`` and ``.srt`` output.
+        lang: Whisper language code. ``None`` asks the CLI to detect it.
+
+    Returns:
+        Argument list. Detection uses ``--language auto`` on this machine.
+        The command does not translate and does not call a cloud recognizer.
+    """
+    command = [
+        cli,
+        audio_path,
+        "--model",
+        model_path,
+        "--output-txt",
+        "--output-srt",
+        "--output-file",
+        output_base,
+        "--language",
+        lang if lang else "auto",
+    ]
+    return command
+
+
+def resolve_whisper_cli() -> str:
+    """Return the whisper.cpp CLI built for this checkout.
+
+    ``WHISPER_CLI`` wins when it points at an executable. Otherwise the build
+    directory under the repo is checked.
+
+    Returns:
+        Path to ``whisper-cli`` or the legacy ``main`` binary. The default
+        path is returned even when the file is missing so the later error
+        includes it.
+    """
+    env_cli = os.getenv("WHISPER_CLI", "")
+    if env_cli and os.path.isfile(env_cli) and os.access(env_cli, os.X_OK):
+        return env_cli
+    bin_dir = os.path.join(REPO_ROOT, "whisper.cpp", "build", "bin")
+    for name in ("whisper-cli", "main"):
+        candidate = os.path.join(bin_dir, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return os.path.join(bin_dir, "whisper-cli")
+
 
 class WhisperTranscriber:
-    def __init__(self, model_path: str = MODEL_PATH):  # 初始化
-        self.model_path = model_path  # 設定模型路徑
-        self.whisper = Whisper.from_pretrained(model_path)  # 載入本地模型
+    """Transcribe audio with the local whisper.cpp CLI."""
+
+    def __init__(self, model_path: str = MODEL_PATH):
+        """Store the requested model. The file is resolved at transcribe time.
+
+        Args:
+            model_path: Model name or path. Defaults to ``WHISPER_MODEL_PATH``
+                or ``medium``.
+        """
+        self.model_path = model_path
 
     def preprocess_audio(self, input_path: str, output_path: str) -> str:
-        """Convert audio to 16kHz mono wav for whisper.cpp. 若失敗則回傳 ffmpeg stderr 訊息。"""
+        """Convert audio to 16kHz mono wav for whisper.cpp.
+
+        Args:
+            input_path: Source audio file.
+            output_path: Destination wav path.
+
+        Returns:
+            ``output_path`` after a successful convert.
+
+        Raises:
+            RuntimeError: ffmpeg failed. The message includes ffmpeg stderr.
+        """
         cmd = [
-            "ffmpeg", "-y", "-i", input_path,
-            "-ar", "16000", "-ac", "1", "-f", "wav", output_path
+            "ffmpeg",
+            "-y",
+            "-i",
+            input_path,
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-f",
+            "wav",
+            output_path,
         ]
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if proc.returncode != 0:
             err_msg = proc.stderr.decode(errors="ignore")
             raise RuntimeError(f"ffmpeg error: {err_msg}")
-        return output_path  # 回傳輸出路徑
+        return output_path
 
     def _segments_to_srt(self, segments):
+        """Format segment dicts as SRT text.
+
+        Args:
+            segments: Dicts with ``start``, ``end``, and ``text`` keys.
+
+        Returns:
+            SRT document text.
+        """
+
         def format_time(seconds):
             ms = int((seconds - int(seconds)) * 1000)
             h = int(seconds // 3600)
             m = int((seconds % 3600) // 60)
             s = int(seconds % 60)
             return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
         text = ""
         for idx, seg in enumerate(segments, 1):
             start = format_time(seg.get("start", 0))
@@ -45,73 +196,70 @@ class WhisperTranscriber:
         return text
 
     def transcribe(self, audio_path: str, lang: Optional[str] = None):
-        import langdetect
-        import shutil
-        # 使用 whisper.cpp CLI 進行翻譯或原文輸出
+        """Transcribe ``audio_path`` with whisper.cpp.
+
+        When ``lang`` is omitted, the CLI gets ``--language auto`` and keeps
+        the spoken language. An explicit code is passed through unchanged.
+        Audio is not sent to a cloud language detector.
+
+        Args:
+            audio_path: Audio file ffmpeg can read.
+            lang: Optional whisper language code.
+
+        Returns:
+            Dict with ``text``, ``srt``, and ``segments``.
+
+        Raises:
+            RuntimeError: ffmpeg or whisper.cpp failed.
+        """
         with tempfile.TemporaryDirectory() as tmpdir:
-            # 先將音檔轉成 16kHz 單聲道 PCM wav
             converted_path = os.path.join(tmpdir, "converted.wav")
             ffmpeg_cmd = [
-                "ffmpeg", "-y", "-i", audio_path,
-                "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", converted_path
+                "ffmpeg",
+                "-y",
+                "-i",
+                audio_path,
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                converted_path,
             ]
             try:
-                subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                subprocess.run(
+                    ffmpeg_cmd,
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
             except Exception as e:
-                logging.error(f"[WhisperTranscriber] ffmpeg 轉檔失敗: {e}")
-                raise RuntimeError(f"ffmpeg 轉檔失敗: {e}")
+                logging.error("[WhisperTranscriber] ffmpeg 轉檔失敗: %s", e)
+                raise RuntimeError(f"ffmpeg 轉檔失敗: {e}") from e
 
             output_base = os.path.join(tmpdir, "result")
-            # 若 self.model_path 不是絕對路徑，嘗試自動補全
-            model_path = self.model_path
-            if not os.path.isabs(model_path) and not os.path.exists(model_path):
-                home = os.path.expanduser("~")
-                candidate = os.path.join(home, ".local/share/whispercpp", f"ggml-{model_path}.bin")
-                if os.path.exists(candidate):
-                    model_path = candidate
-            # 語言偵測（可選）
-            detected_lang = None
-            try:
-                import speech_recognition as sr
-                r = sr.Recognizer()
-                with sr.AudioFile(converted_path) as source:
-                    audio = r.record(source)
-                detected_lang = r.recognize_google(audio, show_all=True)
-            except Exception as e:
-                logging.warning(f"[WhisperTranscriber] 語音語言偵測失敗: {e}")
-            # 組合 CLI 參數
-            cmd = [
-                "./whisper.cpp/build/bin/whisper-cli",
-                converted_path,
-                "--model", model_path,
-                "--output-txt",
-                "--output-srt",
-                "--output-file", output_base
-            ]
-            if lang:
-                cmd += ["--language", lang]
-                if lang != "en":
-                    cmd += ["--translate"]
-            else:
-                if detected_lang and not (isinstance(detected_lang, str) and detected_lang.startswith("en")):
-                    cmd += ["--translate"]
-            logging.info(f"[WhisperTranscriber] CLI 參數: {' '.join(cmd)}")
-            try:
-                subprocess.run(cmd, check=True)
-            except Exception as e:
-                logging.error(f"[WhisperTranscriber] whisper.cpp CLI 執行失敗: {e}")
-                raise
-            # 讀取 txt 結果
+            model_path = resolve_model_path(self.model_path)
+            cli = resolve_whisper_cli()
+            cmd = build_whisper_command(
+                cli, converted_path, model_path, output_base, lang
+            )
+            logging.info("[WhisperTranscriber] CLI 參數: %s", " ".join(cmd))
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if proc.returncode != 0:
+                err = proc.stderr.decode(errors="ignore")
+                logging.error("[WhisperTranscriber] whisper.cpp CLI 執行失敗: %s", err)
+                raise RuntimeError(f"whisper.cpp CLI 執行失敗: {err}")
             txt_path = output_base + ".txt"
             srt_path = output_base + ".srt"
             text = ""
             srt = ""
             if os.path.exists(txt_path):
-                with open(txt_path, "r", encoding="utf-8") as f:
-                    text = f.read()
+                with open(txt_path, "r", encoding="utf-8") as handle:
+                    text = handle.read()
             if os.path.exists(srt_path):
-                with open(srt_path, "r", encoding="utf-8") as f:
-                    srt = f.read()
+                with open(srt_path, "r", encoding="utf-8") as handle:
+                    srt = handle.read()
             return {
                 "text": text,
                 "srt": srt,
