@@ -69,6 +69,41 @@ def resolve_model_path(model_path: str) -> str:
     return candidates[-1]
 
 
+def build_whisper_command(
+    cli: str,
+    audio_path: str,
+    model_path: str,
+    output_base: str,
+    lang: Optional[str] = None,
+) -> list:
+    """Build the whisper.cpp CLI command for one file.
+
+    Args:
+        cli: Path to ``whisper-cli``.
+        audio_path: 16 kHz mono wav.
+        model_path: Local ggml model file.
+        output_base: Path prefix for ``.txt`` and ``.srt`` output.
+        lang: Whisper language code. ``None`` asks the CLI to detect it.
+
+    Returns:
+        Argument list. Detection uses ``--language auto`` on this machine.
+        The command does not translate and does not call a cloud recognizer.
+    """
+    command = [
+        cli,
+        audio_path,
+        "--model",
+        model_path,
+        "--output-txt",
+        "--output-srt",
+        "--output-file",
+        output_base,
+        "--language",
+        lang if lang else "auto",
+    ]
+    return command
+
+
 def resolve_whisper_cli() -> str:
     """Return the whisper.cpp CLI built for this checkout.
 
@@ -163,11 +198,9 @@ class WhisperTranscriber:
     def transcribe(self, audio_path: str, lang: Optional[str] = None):
         """Transcribe ``audio_path`` with whisper.cpp.
 
-        Non-English language values still pass ``--translate``, matching the
-        previous CLI behavior. When ``lang`` is omitted, Google language
-        detection is attempted and a non-English result also adds
-        ``--translate``. Detection failure is logged and transcription
-        continues without that flag.
+        When ``lang`` is omitted, the CLI gets ``--language auto`` and keeps
+        the spoken language. An explicit code is passed through unchanged.
+        Audio is not sent to a cloud language detector.
 
         Args:
             audio_path: Audio file ffmpeg can read.
@@ -207,36 +240,10 @@ class WhisperTranscriber:
 
             output_base = os.path.join(tmpdir, "result")
             model_path = resolve_model_path(self.model_path)
-            detected_lang = None
-            try:
-                import speech_recognition as sr
-
-                recognizer = sr.Recognizer()
-                with sr.AudioFile(converted_path) as source:
-                    audio = recognizer.record(source)
-                detected_lang = recognizer.recognize_google(audio, show_all=True)
-            except Exception as e:
-                logging.warning("[WhisperTranscriber] 語音語言偵測失敗: %s", e)
             cli = resolve_whisper_cli()
-            cmd = [
-                cli,
-                converted_path,
-                "--model",
-                model_path,
-                "--output-txt",
-                "--output-srt",
-                "--output-file",
-                output_base,
-            ]
-            if lang:
-                cmd += ["--language", lang]
-                if lang != "en":
-                    cmd += ["--translate"]
-            else:
-                if detected_lang and not (
-                    isinstance(detected_lang, str) and detected_lang.startswith("en")
-                ):
-                    cmd += ["--translate"]
+            cmd = build_whisper_command(
+                cli, converted_path, model_path, output_base, lang
+            )
             logging.info("[WhisperTranscriber] CLI 參數: %s", " ".join(cmd))
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             if proc.returncode != 0:

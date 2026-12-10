@@ -3,6 +3,7 @@ import os
 
 from src.transcribe.whisper_runner import (
     _is_real_model,
+    build_whisper_command,
     resolve_model_path,
     resolve_whisper_cli,
 )
@@ -38,6 +39,21 @@ def test_resolve_whisper_cli_uses_env(tmp_path, monkeypatch):
     cli.chmod(0o755)
     monkeypatch.setenv("WHISPER_CLI", str(cli))
     assert resolve_whisper_cli() == str(cli)
+
+
+def test_web_upload_uses_local_auto_detect():
+    command = build_whisper_command("whisper-cli", "in.wav", "model.bin", "out")
+    assert "--language" in command
+    assert command[command.index("--language") + 1] == "auto"
+    assert "--translate" not in command
+
+
+def test_explicit_language_is_not_translated():
+    command = build_whisper_command(
+        "whisper-cli", "in.wav", "model.bin", "out", lang="zh"
+    )
+    assert command[command.index("--language") + 1] == "zh"
+    assert "--translate" not in command
 
 
 def test_missing_env_cli_falls_back(monkeypatch):

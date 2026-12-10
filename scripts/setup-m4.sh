@@ -32,7 +32,11 @@ if [[ ! -x "$PY" ]]; then
 fi
 
 if [[ ! -f whisper.cpp/CMakeLists.txt ]]; then
-  rm -rf whisper.cpp
+  if [[ -d whisper.cpp ]] && [[ -n "$(find whisper.cpp -mindepth 1 -print -quit)" ]]; then
+    echo "whisper.cpp already exists but is not a whisper.cpp checkout." >&2
+    echo "Move that directory aside, then run this script again. It was not deleted." >&2
+    exit 1
+  fi
   git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git whisper.cpp
 fi
 
@@ -59,7 +63,7 @@ mkdir -p "$MODEL_DIR"
 if [[ ! -f "$MODEL" || "$(stat -f%z "$MODEL")" -lt 1000000000 ]]; then
   echo "Downloading ggml-medium.bin (about 1.5 GB)..."
   curl -L --fail --retry 3 -o "$MODEL.partial" \
-    "https://huggingface.co/datasets/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin"
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin"
   mv "$MODEL.partial" "$MODEL"
 fi
 
